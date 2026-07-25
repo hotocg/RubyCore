@@ -2,6 +2,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace RubyCore
 {
@@ -54,7 +55,9 @@ namespace RubyCore
                 if (!File.Exists(dllPath))
                 {
                     var sketchUpDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "SketchUp");
-                    var dirs = Directory.GetDirectories(sketchUpDir, $"SketchUp {version?.ToString() ?? "*"}").OrderByDescending(d => d).ToArray();
+                    var dirs = Directory.GetDirectories(sketchUpDir, $"SketchUp {version?.ToString() ?? "*"}")
+                        .Where(x => Regex.IsMatch(x, @"SketchUp \d{4}"))
+                        .OrderByDescending(d => d).ToArray();
                     if (dirs.Length > 0)
                     {
                         hostDir = dirs.First();
