@@ -34,6 +34,11 @@ namespace RubyCore
         #region 生命周期
 
         /// <summary>
+        /// Ruby 启动时可能保留的 argv 和 UTF-8 参数内存，在 VM 结束后统一释放
+        /// </summary>
+        private static IntPtr _startupArguments;
+
+        /// <summary>
         /// 判断模块是否存在
         /// </summary>
         internal static bool IsExistModule
@@ -74,18 +79,34 @@ namespace RubyCore
         internal static void Initialize()
         {
             if (IsInitialized) return;
-            IsInitialized = true;
 
             if (_ApiVersion >= new Version("1.9"))
             {
                 var argc = 0;
                 var argvPtr = IntPtr.Zero;
                 ruby_sysinit(ref argc, ref argvPtr);
+
+                if (Delegates.ruby_init_stack is not null)
+                {
+                    // 嵌入宿主需要在创建 VM 前登记当前线程栈，供 Ruby 的执行上下文和 GC 使用
+                    var stackMarker = new VALUE(IntPtr.Zero);
+                    ruby_init_stack(ref stackMarker);
+                }
             }
 
             ruby_init();
             //ruby_setup();
-            ruby_init_loadpath();
+
+            if (_ApiVersion >= new Version(3, 4))
+            {
+                InitializeBuiltinFeatures();
+            }
+            else
+            {
+                ruby_init_loadpath();
+            }
+
+            IsInitialized = true;
 
             Console.WriteLine(new string('-', 50));
             Console.WriteLine($"DllPath: {_ApiDll}");
@@ -98,12 +119,49 @@ namespace RubyCore
 
         }
 
+        /// <summary>
+        /// 通过空脚本启动选项完成 Ruby 3.4 及以上版本的核心方法和加载路径初始化
+        /// <para>禁用 gems 和 RUBYOPT，避免嵌入宿主依赖外部 Ruby 安装配置</para>
+        /// </summary>
+        private static void InitializeBuiltinFeatures()
+        {
+            var arguments = new[] { "RubyCore", "--disable-gems", "--disable-rubyopt", "-e", string.Empty };
+            var encodedArguments = arguments.Select(Encodings.UTF8.GetBytes).ToArray();
+            var pointerBytes = (arguments.Length + 1) * IntPtr.Size;
+            var bufferSize = pointerBytes + encodedArguments.Sum(argument => argument.Length + 1);
+            _startupArguments = Marshal.AllocHGlobal(bufferSize);
+
+            // 将 argv 指针表和字符串放在同一块内存中，避免 Ruby 保存已经失效的临时指针
+            var stringOffset = pointerBytes;
+            for (var i = 0; i < encodedArguments.Length; i++)
+            {
+                var argument = encodedArguments[i];
+                var argumentPointer = IntPtr.Add(_startupArguments, stringOffset);
+                Marshal.WriteIntPtr(_startupArguments, i * IntPtr.Size, argumentPointer);
+                Marshal.Copy(argument, 0, argumentPointer, argument.Length);
+                Marshal.WriteByte(argumentPointer, argument.Length, 0);
+                stringOffset += argument.Length + 1;
+            }
+            Marshal.WriteIntPtr(_startupArguments, arguments.Length * IntPtr.Size, IntPtr.Zero);
+
+            var node = ruby_options(arguments.Length, _startupArguments);
+            if (ruby_executable_node(node, out var status) == 0)
+            {
+                throw new InvalidOperationException($"Ruby 核心初始化失败，退出状态 {status}");
+            }
+
+            status = ruby_exec_node(node);
+            if (status != 0) throw new InvalidOperationException($"Ruby 空脚本初始化失败，退出状态 {status}");
+        }
+
         internal static void Shutdown()
         {
             if (!IsInitialized) return;
 
             ReleasePendingValueRoots();
             ruby_finalize();
+            Marshal.FreeHGlobal(_startupArguments);
+            _startupArguments = IntPtr.Zero;
             //GC.Collect();
             //GC.WaitForPendingFinalizers();
 
@@ -232,6 +290,26 @@ namespace RubyCore
         /// 设置 Ruby 运行时
         /// </summary>
         internal static void ruby_setup() => Delegates.ruby_setup();
+
+        /// <summary>
+        /// 注册当前线程的 Ruby 栈边界
+        /// </summary>
+        internal static void ruby_init_stack(ref VALUE stackMarker) => Delegates.ruby_init_stack(ref stackMarker);
+
+        /// <summary>
+        /// 解析 Ruby 启动选项并加载内置 Ruby 方法
+        /// </summary>
+        internal static IntPtr ruby_options(int argc, IntPtr argv) => Delegates.ruby_options(argc, argv);
+
+        /// <summary>
+        /// 判断 Ruby 启动选项返回值是否为可执行节点，并取得退出状态
+        /// </summary>
+        internal static int ruby_executable_node(IntPtr node, out int status) => Delegates.ruby_executable_node(node, out status);
+
+        /// <summary>
+        /// 执行 Ruby 节点并返回状态，保留 VM 供后续嵌入调用
+        /// </summary>
+        internal static int ruby_exec_node(IntPtr node) => Delegates.ruby_exec_node(node);
 
         /// <summary>
         /// 初始化 Ruby 运行时
@@ -834,7 +912,16 @@ namespace RubyCore
                 #region 引擎
                 ruby_sysinit = WindowsLoader.GetFuncByName<Delegate_ruby_sysinit>(nameof(ruby_sysinit), _ApiDll);
                 ruby_setup = WindowsLoader.GetFuncByName<Delegate_ruby_setup>(nameof(ruby_setup), _ApiDll);
+                ruby_init_stack = WindowsLoader.TryGetFuncByName<Delegate_ruby_init_stack>(nameof(ruby_init_stack), _ApiDll);
                 ruby_init = WindowsLoader.GetFuncByName<Delegate_ruby_init>(nameof(ruby_init), _ApiDll);
+
+                if (_ApiVersion >= new Version(3, 4))
+                {
+                    ruby_options = WindowsLoader.GetFuncByName<Delegate_ruby_options>(nameof(ruby_options), _ApiDll);
+                    ruby_executable_node = WindowsLoader.GetFuncByName<Delegate_ruby_executable_node>(nameof(ruby_executable_node), _ApiDll);
+                    ruby_exec_node = WindowsLoader.GetFuncByName<Delegate_ruby_exec_node>(nameof(ruby_exec_node), _ApiDll);
+                }
+
                 ruby_init_loadpath = WindowsLoader.GetFuncByName<Delegate_ruby_init_loadpath>(nameof(ruby_init_loadpath), _ApiDll);
                 ruby_incpush = WindowsLoader.GetFuncByName<Delegate_ruby_incpush>(nameof(ruby_incpush), _ApiDll);
                 ruby_finalize = WindowsLoader.GetFuncByName<Delegate_ruby_finalize>(nameof(ruby_finalize), _ApiDll);
@@ -930,8 +1017,20 @@ namespace RubyCore
             internal static Delegate_ruby_sysinit ruby_sysinit;
             internal delegate void Delegate_ruby_setup();
             internal static Delegate_ruby_setup ruby_setup;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate void Delegate_ruby_init_stack(ref VALUE stackMarker);
+            internal static Delegate_ruby_init_stack ruby_init_stack;
             internal delegate void Delegate_ruby_init();
             internal static Delegate_ruby_init ruby_init;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate IntPtr Delegate_ruby_options(int argc, IntPtr argv);
+            internal static Delegate_ruby_options ruby_options;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate int Delegate_ruby_executable_node(IntPtr node, out int status);
+            internal static Delegate_ruby_executable_node ruby_executable_node;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate int Delegate_ruby_exec_node(IntPtr node);
+            internal static Delegate_ruby_exec_node ruby_exec_node;
             internal delegate void Delegate_ruby_init_loadpath();
             internal static Delegate_ruby_init_loadpath ruby_init_loadpath;
             internal delegate void Delegate_ruby_incpush(IntPtr path);

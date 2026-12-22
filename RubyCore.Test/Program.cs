@@ -35,9 +35,15 @@ namespace RubyCore.Test
                 //hostDir = @"C:\Program Files (x86)\SketchUp\SketchUp 2013";
                 //dllPath = Path.Combine(hostDir, "msvcrt-ruby18.dll");
 
-                RbEngine.Initialize(dllPath);
-                //RbEngine.Initialize();
+                //RbEngine.Initialize(dllPath);
+                RbEngine.Initialize();
 
+                //Task.Run(() =>
+                //{
+                Console.WriteLine(RbEngine.Exec("1+1"));
+                //});
+                Console.ReadLine();
+                return;
                 // ==================================================
                 //dynamic obj = RbEngine.Exec("['a', 'b', 'c']");
                 //var first = obj[0];
