@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
@@ -38,6 +38,12 @@ namespace RubyCore
                 return new Version(VerInfo.ProductMajorPart, VerInfo.ProductMinorPart, VerInfo.ProductBuildPart, VerInfo.ProductPrivatePart);
             }
         }
+
+        /// <summary>
+        /// 判断 Ruby 2.0 是否需要在托管回调返回后再由 Ruby 层抛出异常
+        /// <para>SketchUp 的 Ruby 2.0 Windows DLL 无法可靠地从托管回调直接进入 Ruby rescue</para>
+        /// </summary>
+        internal static bool RequiresCallbackExceptionBridge => _ApiVersion.Major == 2 && _ApiVersion.Minor == 0;
 
         #endregion
 
@@ -173,6 +179,9 @@ namespace RubyCore
             if (status != 0) throw new InvalidOperationException($"Ruby 空脚本初始化失败，退出状态 {status}");
         }
 
+        /// <summary>
+        /// 结束引擎
+        /// </summary>
         internal static void Shutdown()
         {
             if (!IsInitialized) return;
@@ -368,7 +377,22 @@ namespace RubyCore
         /// <summary>
         /// 以保护模式加载 Ruby 脚本文件
         /// </summary>
-        internal static void rb_load_protect(VALUE filePath, int wrap, out int state) => Delegates.rb_load_protect(filePath, wrap, out state);
+        internal static void rb_load_protect(VALUE filePath, int wrap, out int state)
+        {
+            if (Delegates.rb_load is null)
+            {
+                Delegates.rb_load_protect(filePath, wrap, out state);
+            }
+            else
+            {
+                // SketchUp 的 Ruby 2.2 在 rb_load_protect 处理脚本异常时崩溃
+                // 复用 rb_protect 的异常边界，保留原生 rb_load 的文件和 wrap 语义
+                var arguments = rb_ary_new();
+                rb_ary_push(arguments, filePath);
+                rb_ary_push(arguments, wrap == 0 ? RbTypeMap.Qfalse.Ref : RbTypeMap.Qtrue.Ref);
+                rb_protect(LoadProtectFunc, arguments, out state);
+            }
+        }
 
         /// <summary>
         /// 以保护模式调用 Ruby C API
@@ -526,12 +550,25 @@ namespace RubyCore
         /// <summary>
         /// 创建 Ruby 字符串
         /// </summary>
-        internal static VALUE rb_str_new_cstr(string str) => Delegates.rb_str_new_cstr(new(str));
+        internal static VALUE rb_str_new_cstr(string str)
+        {
+            using var text = new StrPtr(str);
+            return Delegates.rb_str_new_cstr(text);
+        }
 
         /// <summary>
         /// 创建 UTF-8 Ruby 字符串
         /// </summary>
-        internal static VALUE rb_utf8_str_new_cstr(string str) => Delegates.rb_utf8_str_new_cstr(new(str));
+        internal static VALUE rb_utf8_str_new_cstr(string str)
+        {
+            using var text = new StrPtr(str);
+            if (Delegates.rb_utf8_str_new_cstr is not null) return Delegates.rb_utf8_str_new_cstr(text);
+
+            // 2.0 提供编码 API，1.8 的 String 则直接保存 UTF-8 字节
+            var value = Delegates.rb_str_new_cstr(text);
+            if (Delegates.rb_enc_associate is not null) return Delegates.rb_enc_associate(value, Delegates.rb_utf8_encoding());
+            return value;
+        }
 
         #endregion
 
@@ -590,7 +627,14 @@ namespace RubyCore
         /// <summary>
         /// ID 转 Ruby Symbol 对象
         /// </summary>
-        internal static VALUE rb_id2sym(ID id) => Delegates.rb_id2sym(id);
+        internal static VALUE rb_id2sym(ID id)
+        {
+            if (Delegates.rb_id2sym is not null) return Delegates.rb_id2sym(id);
+
+            // 老版本只在头文件提供 ID2SYM 宏，通过名称创建 Symbol 可避开 VALUE 位布局差异
+            var name = new StrPtr { Pointer = Delegates.rb_id2name(id) };
+            return InvokeLegacyMethod(Delegates.rb_str_new_cstr(name), "to_sym");
+        }
 
         /// <summary>
         /// Ruby Symbol 对象转 ID
@@ -637,6 +681,16 @@ namespace RubyCore
         }
 
         /// <summary>
+        /// 在旧 DLL 缺少专用导出时，通过受保护的方法调用完成同一操作
+        /// </summary>
+        private static VALUE InvokeLegacyMethod(VALUE receiver, string methodName, params VALUE[] arguments)
+        {
+            var result = rb_funcallv_protect(receiver, rb_intern(methodName), arguments, out var state);
+            if (state != 0) RbException.CatchThrowToCLR();
+            return result;
+        }
+
+        /// <summary>
         /// 当前 Ruby API DLL 是否导出 rb_block_call
         /// </summary>
         internal static bool HasBlockCall => Delegates.rb_block_call != null;
@@ -665,12 +719,27 @@ namespace RubyCore
         /// <summary>
         /// 获取异常信息
         /// </summary>
-        internal static VALUE rb_errinfo() => Delegates.rb_errinfo();
+        internal static VALUE rb_errinfo()
+        {
+            if (Delegates.rb_errinfo is not null) return Delegates.rb_errinfo();
+            return new VALUE(Marshal.ReadIntPtr(Delegates.ruby_errinfo));
+        }
 
         /// <summary>
         /// 设置异常信息
         /// </summary>
-        internal static void rb_set_errinfo(VALUE err) => Delegates.rb_set_errinfo(err);
+        internal static void rb_set_errinfo(VALUE err)
+        {
+            if (Delegates.rb_set_errinfo is not null)
+            {
+                Delegates.rb_set_errinfo(err);
+            }
+            else
+            {
+                // Ruby 1.8 通过可写的 ruby_errinfo 全局变量保存当前异常
+                Marshal.WriteIntPtr(Delegates.ruby_errinfo, err.Pointer);
+            }
+        }
 
         /// <summary>
         /// 抛出 Ruby 异常对象
@@ -703,12 +772,21 @@ namespace RubyCore
         /// <summary>
         /// 获取 Ruby 数组指定索引的元素
         /// </summary>
-        internal static VALUE rb_ary_entry(VALUE array, long index) => Delegates.rb_ary_entry(array, index);
+        internal static VALUE rb_ary_entry(VALUE array, long index)
+        {
+            // Windows 的 C long 在 x86 和 x64 上都是 32 位
+            if (index < int.MinValue || index > int.MaxValue) return RbTypeMap.Qnil.Ref;
+            return Delegates.rb_ary_entry(array, (int)index);
+        }
 
         /// <summary>
         /// 设置 Ruby 数组指定索引的元素
         /// </summary>
-        internal static void rb_ary_store(VALUE array, long index, VALUE value) => Delegates.rb_ary_store(array, index, value);
+        internal static void rb_ary_store(VALUE array, long index, VALUE value)
+        {
+            if (index < int.MinValue || index > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(index));
+            Delegates.rb_ary_store(array, (int)index, value);
+        }
         #endregion
 
         #region 哈希
@@ -730,17 +808,17 @@ namespace RubyCore
         /// <summary>
         /// 判断 Ruby 哈希是否包含指定键
         /// </summary>
-        internal static VALUE rb_hash_has_key(VALUE hash, VALUE key) => Delegates.rb_hash_has_key(hash, key);
+        internal static VALUE rb_hash_has_key(VALUE hash, VALUE key) => Delegates.rb_hash_has_key?.Invoke(hash, key) ?? InvokeLegacyMethod(hash, "key?", key);
 
         /// <summary>
         /// 获取 Ruby 哈希键数组
         /// </summary>
-        internal static VALUE rb_hash_keys(VALUE hash) => Delegates.rb_hash_keys(hash);
+        internal static VALUE rb_hash_keys(VALUE hash) => Delegates.rb_hash_keys?.Invoke(hash) ?? InvokeLegacyMethod(hash, "keys");
 
         /// <summary>
         /// 获取 Ruby 哈希值数组
         /// </summary>
-        internal static VALUE rb_hash_values(VALUE hash) => Delegates.rb_hash_values(hash);
+        internal static VALUE rb_hash_values(VALUE hash) => Delegates.rb_hash_values?.Invoke(hash) ?? InvokeLegacyMethod(hash, "values");
 
         #endregion
 
@@ -756,6 +834,17 @@ namespace RubyCore
         #endregion
 
         #region 保护回调
+
+        /// <summary>
+        /// 在 rb_protect 中调用旧版 rb_load，参数数组保存路径和 wrap 标志
+        /// </summary>
+        private static readonly Delegates.Delegate_rb_protect_func LoadProtectFunc = data =>
+        {
+            var path = rb_ary_entry(data, 0);
+            var wrap = rb_ary_entry(data, 1) == RbTypeMap.Qtrue.Ref;
+            Delegates.rb_load(path, wrap ? 1 : 0);
+            return RbTypeMap.Qnil.Ref;
+        };
 
         /// <summary>
         /// 在 rb_protect 中执行 rb_require
@@ -949,6 +1038,10 @@ namespace RubyCore
                 rb_eval_string = WindowsLoader.GetFuncByName<Delegate_rb_eval_string>(nameof(rb_eval_string), _ApiDll);
                 rb_eval_string_protect = WindowsLoader.GetFuncByName<Delegate_rb_eval_string_protect>(nameof(rb_eval_string_protect), _ApiDll);
                 rb_load_protect = WindowsLoader.GetFuncByName<Delegate_rb_load_protect>(nameof(rb_load_protect), _ApiDll);
+                if (_ApiVersion.Major == 2 && _ApiVersion.Minor == 2)
+                {
+                    rb_load = WindowsLoader.GetFuncByName<Delegate_rb_load>(nameof(rb_load), _ApiDll);
+                }
                 rb_protect = WindowsLoader.GetFuncByName<Delegate_rb_protect>(nameof(rb_protect), _ApiDll);
                 rb_require = WindowsLoader.GetFuncByName<Delegate_rb_require>(nameof(rb_require), _ApiDll);
                 rb_p = WindowsLoader.GetFuncByName<Delegate_rb_p>(nameof(rb_p), _ApiDll);
@@ -978,8 +1071,14 @@ namespace RubyCore
 
                 #region 字符串
                 rb_string_value_cstr = WindowsLoader.GetFuncByName<Delegate_rb_string_value_cstr>(nameof(rb_string_value_cstr), _ApiDll);
-                rb_str_new_cstr = WindowsLoader.GetFuncByName<Delegate_rb_str_new_cstr>(nameof(rb_str_new_cstr), _ApiDll);
-                rb_utf8_str_new_cstr = WindowsLoader.GetFuncByName<Delegate_rb_utf8_str_new_cstr>(nameof(rb_utf8_str_new_cstr), _ApiDll);
+                rb_str_new_cstr = WindowsLoader.TryGetFuncByName<Delegate_rb_str_new_cstr>(nameof(rb_str_new_cstr), _ApiDll)
+                    ?? WindowsLoader.GetFuncByName<Delegate_rb_str_new_cstr>("rb_str_new2", _ApiDll);
+                rb_utf8_str_new_cstr = WindowsLoader.TryGetFuncByName<Delegate_rb_utf8_str_new_cstr>(nameof(rb_utf8_str_new_cstr), _ApiDll);
+                if (rb_utf8_str_new_cstr is null)
+                {
+                    rb_enc_associate = WindowsLoader.TryGetFuncByName<Delegate_rb_enc_associate>(nameof(rb_enc_associate), _ApiDll);
+                    if (rb_enc_associate is not null) rb_utf8_encoding = WindowsLoader.GetFuncByName<Delegate_rb_utf8_encoding>(nameof(rb_utf8_encoding), _ApiDll);
+                }
                 #endregion
 
                 #region 数值
@@ -988,7 +1087,8 @@ namespace RubyCore
                 rb_num2dbl = WindowsLoader.GetFuncByName<Delegate_rb_num2dbl>(nameof(rb_num2dbl), _ApiDll);
                 rb_int2inum = WindowsLoader.GetFuncByName<Delegate_rb_int2inum>(nameof(rb_int2inum), _ApiDll);
                 rb_ll2inum = WindowsLoader.GetFuncByName<Delegate_rb_ll2inum>(nameof(rb_ll2inum), _ApiDll);
-                rb_float_new = WindowsLoader.GetFuncByName<Delegate_rb_float_new>(nameof(rb_float_new), _ApiDll);
+                rb_float_new = WindowsLoader.TryGetFuncByName<Delegate_rb_float_new>(nameof(rb_float_new), _ApiDll)
+                    ?? WindowsLoader.GetFuncByName<Delegate_rb_float_new>("rb_float_new_in_heap", _ApiDll);
                 #endregion
 
                 #region 全局变量
@@ -998,17 +1098,24 @@ namespace RubyCore
 
                 #region 调用
                 rb_intern = WindowsLoader.GetFuncByName<Delegate_rb_intern>(nameof(rb_intern), _ApiDll);
-                rb_id2sym = WindowsLoader.GetFuncByName<Delegate_rb_id2sym>(nameof(rb_id2sym), _ApiDll);
-                rb_sym2id = WindowsLoader.GetFuncByName<Delegate_rb_sym2id>(nameof(rb_sym2id), _ApiDll);
+                rb_id2sym = WindowsLoader.TryGetFuncByName<Delegate_rb_id2sym>(nameof(rb_id2sym), _ApiDll);
+                if (rb_id2sym is null) rb_id2name = WindowsLoader.GetFuncByName<Delegate_rb_id2name>(nameof(rb_id2name), _ApiDll);
+                rb_sym2id = WindowsLoader.TryGetFuncByName<Delegate_rb_sym2id>(nameof(rb_sym2id), _ApiDll)
+                    ?? WindowsLoader.GetFuncByName<Delegate_rb_sym2id>("rb_to_id", _ApiDll);
                 rb_funcall = WindowsLoader.GetFuncByName<Delegate_rb_funcall>(nameof(rb_funcall), _ApiDll);
-                rb_funcallv = WindowsLoader.GetFuncByName<Delegate_rb_funcallv>(nameof(rb_funcallv), _ApiDll);
-                // Ruby 1.8 不导出 rb_block_call，迭代器会回退到 Ruby 的 Enumerator
+                rb_funcallv = WindowsLoader.TryGetFuncByName<Delegate_rb_funcallv>(nameof(rb_funcallv), _ApiDll)
+                    ?? WindowsLoader.GetFuncByName<Delegate_rb_funcallv>("rb_funcall2", _ApiDll);
+                // Ruby 1.8 通过已有的集合转换或枚举方法迭代
                 rb_block_call = WindowsLoader.TryGetFuncByName<Delegate_rb_block_call>(nameof(rb_block_call), _ApiDll);
                 #endregion
 
                 #region 异常
-                rb_errinfo = WindowsLoader.GetFuncByName<Delegate_rb_errinfo>(nameof(rb_errinfo), _ApiDll);
-                rb_set_errinfo = WindowsLoader.GetFuncByName<Delegate_rb_set_errinfo>(nameof(rb_set_errinfo), _ApiDll);
+                rb_errinfo = WindowsLoader.TryGetFuncByName<Delegate_rb_errinfo>(nameof(rb_errinfo), _ApiDll);
+                rb_set_errinfo = WindowsLoader.TryGetFuncByName<Delegate_rb_set_errinfo>(nameof(rb_set_errinfo), _ApiDll);
+                if (rb_errinfo is null || rb_set_errinfo is null)
+                {
+                    ruby_errinfo = WindowsLoader.GetFunction(WindowsLoader.Load(_ApiDll), nameof(ruby_errinfo));
+                }
                 rb_exc_raise = WindowsLoader.GetFuncByName<Delegate_rb_exc_raise>(nameof(rb_exc_raise), _ApiDll);
                 #endregion
 
@@ -1023,9 +1130,9 @@ namespace RubyCore
                 rb_hash_new = WindowsLoader.GetFuncByName<Delegate_rb_hash_new>(nameof(rb_hash_new), _ApiDll);
                 rb_hash_aref = WindowsLoader.GetFuncByName<Delegate_rb_hash_aref>(nameof(rb_hash_aref), _ApiDll);
                 rb_hash_aset = WindowsLoader.GetFuncByName<Delegate_rb_hash_aset>(nameof(rb_hash_aset), _ApiDll);
-                rb_hash_has_key = WindowsLoader.GetFuncByName<Delegate_rb_hash_has_key>(nameof(rb_hash_has_key), _ApiDll);
-                rb_hash_keys = WindowsLoader.GetFuncByName<Delegate_rb_hash_keys>(nameof(rb_hash_keys), _ApiDll);
-                rb_hash_values = WindowsLoader.GetFuncByName<Delegate_rb_hash_values>(nameof(rb_hash_values), _ApiDll);
+                rb_hash_has_key = WindowsLoader.TryGetFuncByName<Delegate_rb_hash_has_key>(nameof(rb_hash_has_key), _ApiDll);
+                rb_hash_keys = WindowsLoader.TryGetFuncByName<Delegate_rb_hash_keys>(nameof(rb_hash_keys), _ApiDll);
+                rb_hash_values = WindowsLoader.TryGetFuncByName<Delegate_rb_hash_values>(nameof(rb_hash_values), _ApiDll);
                 #endregion
 
                 #region 类
@@ -1034,13 +1141,16 @@ namespace RubyCore
             }
 
             #region 引擎
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate void Delegate_ruby_sysinit(ref int argc, ref IntPtr argv);
             internal static Delegate_ruby_sysinit ruby_sysinit;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate void Delegate_ruby_setup();
             internal static Delegate_ruby_setup ruby_setup;
             [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate void Delegate_ruby_init_stack(ref VALUE stackMarker);
             internal static Delegate_ruby_init_stack ruby_init_stack;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate void Delegate_ruby_init();
             internal static Delegate_ruby_init ruby_init;
             [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -1052,21 +1162,31 @@ namespace RubyCore
             [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate int Delegate_ruby_exec_node(IntPtr node);
             internal static Delegate_ruby_exec_node ruby_exec_node;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate void Delegate_ruby_init_loadpath();
             internal static Delegate_ruby_init_loadpath ruby_init_loadpath;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate void Delegate_ruby_incpush(IntPtr path);
             internal static Delegate_ruby_incpush ruby_incpush;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate void Delegate_ruby_finalize();
             internal static Delegate_ruby_finalize ruby_finalize;
 
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate void Delegate_ruby_show_version();
             internal static Delegate_ruby_show_version ruby_show_version;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_eval_string(StrPtr str);
             internal static Delegate_rb_eval_string rb_eval_string;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_eval_string_protect(StrPtr str, out int state);
             internal static Delegate_rb_eval_string_protect rb_eval_string_protect;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate void Delegate_rb_load_protect(VALUE filePath, int wrap, out int state);
             internal static Delegate_rb_load_protect rb_load_protect;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate void Delegate_rb_load(VALUE filePath, int wrap);
+            internal static Delegate_rb_load rb_load;
             [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_protect_func(VALUE data);
             [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -1075,17 +1195,22 @@ namespace RubyCore
             [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_require(IntPtr feature);
             internal static Delegate_rb_require rb_require;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_p(VALUE obj);
             internal static Delegate_rb_p rb_p;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_io_puts(int argc, IntPtr[] argv, VALUE io);
             internal static Delegate_rb_io_puts rb_io_puts;
             #endregion
 
             #region 模块
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_define_module(string name);
             internal static Delegate_rb_define_module rb_define_module;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate void Delegate_rb_define_module_function(VALUE klass, string mid, Delegate func, int arity);
             internal static Delegate_rb_define_module_function rb_define_module_function;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate void Delegate_rb_define_global_function(string name, Delegate func, int arity);
             internal static Delegate_rb_define_global_function rb_define_global_function;
             [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -1097,15 +1222,19 @@ namespace RubyCore
             #endregion
 
             #region 对象
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_obj_as_string(VALUE obj);
             internal static Delegate_rb_obj_as_string rb_obj_as_string;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_obj_class(VALUE obj);
             internal static Delegate_rb_obj_class rb_obj_class;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate string Delegate_rb_obj_classname(VALUE obj);
             internal static Delegate_rb_obj_classname rb_obj_classname;
             [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate int Delegate_rb_respond_to(VALUE obj, ID id);
             internal static Delegate_rb_respond_to rb_respond_to;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_hash(VALUE obj);
             internal static Delegate_rb_hash rb_hash;
             #endregion
@@ -1120,45 +1249,70 @@ namespace RubyCore
             #endregion
 
             #region 字符串
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate IntPtr Delegate_rb_string_value_cstr(ref VALUE str);
             internal static Delegate_rb_string_value_cstr rb_string_value_cstr;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_str_new_cstr(StrPtr str);
             internal static Delegate_rb_str_new_cstr rb_str_new_cstr;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_utf8_str_new_cstr(StrPtr str);
             internal static Delegate_rb_utf8_str_new_cstr rb_utf8_str_new_cstr;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate VALUE Delegate_rb_enc_associate(VALUE value, IntPtr encoding);
+            internal static Delegate_rb_enc_associate rb_enc_associate;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate IntPtr Delegate_rb_utf8_encoding();
+            internal static Delegate_rb_utf8_encoding rb_utf8_encoding;
             #endregion
 
             #region 数值
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate int Delegate_rb_num2int(VALUE num);
             internal static Delegate_rb_num2int rb_num2int;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate long Delegate_rb_num2ll(VALUE num);
             internal static Delegate_rb_num2ll rb_num2ll;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate double Delegate_rb_num2dbl(VALUE num);
             internal static Delegate_rb_num2dbl rb_num2dbl;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_int2inum(int num);
             internal static Delegate_rb_int2inum rb_int2inum;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_ll2inum(long num);
             internal static Delegate_rb_ll2inum rb_ll2inum;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_float_new(double num);
             internal static Delegate_rb_float_new rb_float_new;
             #endregion
 
             #region 全局变量
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_gv_get(string name);
             internal static Delegate_rb_gv_get rb_gv_get;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_gv_set(string name, VALUE value);
             internal static Delegate_rb_gv_set rb_gv_set;
             #endregion
 
             #region 调用
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate ID Delegate_rb_intern(string name);
             internal static Delegate_rb_intern rb_intern;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_id2sym(ID id);
             internal static Delegate_rb_id2sym rb_id2sym;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate IntPtr Delegate_rb_id2name(ID id);
+            internal static Delegate_rb_id2name rb_id2name;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate ID Delegate_rb_sym2id(VALUE symbol);
             internal static Delegate_rb_sym2id rb_sym2id;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_funcall(VALUE recv, ID mid, int argc, params VALUE[] argv);
             internal static Delegate_rb_funcall rb_funcall;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_funcallv(VALUE recv, ID mid, int argc, IntPtr argv);
             internal static Delegate_rb_funcallv rb_funcallv;
             [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -1169,41 +1323,56 @@ namespace RubyCore
             #endregion
 
             #region 异常
+            internal static IntPtr ruby_errinfo;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_errinfo();
             internal static Delegate_rb_errinfo rb_errinfo;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate void Delegate_rb_set_errinfo(VALUE err);
             internal static Delegate_rb_set_errinfo rb_set_errinfo;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate void Delegate_rb_exc_raise(VALUE err);
             internal static Delegate_rb_exc_raise rb_exc_raise;
             #endregion
 
             #region 数组
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_ary_new();
             internal static Delegate_rb_ary_new rb_ary_new;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_ary_push(VALUE array, VALUE value);
             internal static Delegate_rb_ary_push rb_ary_push;
-            internal delegate VALUE Delegate_rb_ary_entry(VALUE array, long index);
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate VALUE Delegate_rb_ary_entry(VALUE array, int index);
             internal static Delegate_rb_ary_entry rb_ary_entry;
-            internal delegate void Delegate_rb_ary_store(VALUE array, long index, VALUE value);
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+            internal delegate void Delegate_rb_ary_store(VALUE array, int index, VALUE value);
             internal static Delegate_rb_ary_store rb_ary_store;
             #endregion
 
             #region 哈希
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_hash_new();
             internal static Delegate_rb_hash_new rb_hash_new;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_hash_aref(VALUE hash, VALUE key);
             internal static Delegate_rb_hash_aref rb_hash_aref;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_hash_aset(VALUE hash, VALUE key, VALUE value);
             internal static Delegate_rb_hash_aset rb_hash_aset;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_hash_has_key(VALUE hash, VALUE key);
             internal static Delegate_rb_hash_has_key rb_hash_has_key;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_hash_keys(VALUE hash);
             internal static Delegate_rb_hash_keys rb_hash_keys;
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_hash_values(VALUE hash);
             internal static Delegate_rb_hash_values rb_hash_values;
             #endregion
 
             #region 类
+            [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             internal delegate VALUE Delegate_rb_class_name(VALUE obj);
             internal static Delegate_rb_class_name rb_class_name;
             #endregion

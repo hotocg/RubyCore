@@ -26,15 +26,18 @@ namespace RubyCore
         {
             if (func is null) throw new ArgumentNullException(nameof(func));
 
+            var useExceptionBridge = Runtime.RequiresCallbackExceptionBridge;
             return (argc, argv, self) =>
             {
                 try
                 {
                     var args = ParseArguments(argc, argv);
-                    return (func(self.Obj, args) ?? RbTypeMap.Qnil).Ref;
+                    var result = func(self.Obj, args) ?? RbTypeMap.Qnil;
+                    return useExceptionBridge ? CreateBridgeResult(false, result).Ref : result.Ref;
                 }
                 catch (Exception ex)
                 {
+                    if (useExceptionBridge) return CreateBridgeResult(true, new RbString(ex.Message ?? "CLR 回调异常")).Ref;
                     return RbException.RaiseClrExceptionToRuby(ex);
                 }
             };
@@ -47,19 +50,79 @@ namespace RubyCore
         {
             if (action is null) throw new ArgumentNullException(nameof(action));
 
+            var useExceptionBridge = Runtime.RequiresCallbackExceptionBridge;
             return (argc, argv, self) =>
             {
                 try
                 {
                     var args = ParseArguments(argc, argv);
                     action(self.Obj, args);
-                    return RbTypeMap.Qnil.Ref;
+                    return useExceptionBridge ? CreateBridgeResult(false, RbTypeMap.Qnil).Ref : RbTypeMap.Qnil.Ref;
                 }
                 catch (Exception ex)
                 {
+                    if (useExceptionBridge) return CreateBridgeResult(true, new RbString(ex.Message ?? "CLR 回调异常")).Ref;
                     return RbException.RaiseClrExceptionToRuby(ex);
                 }
             };
+        }
+
+        /// <summary>
+        /// 创建 Ruby 2.0 回调桥接使用的临时方法名
+        /// </summary>
+        internal static string CreateBridgeCallbackName()
+        {
+            return "__rubycore_callback_" + Guid.NewGuid().ToString("N");
+        }
+
+        /// <summary>
+        /// 在托管回调返回后安装 Ruby 层异常包装方法
+        /// <para>Ruby 2.0 的包装方法把 CLR 异常消息转换为 Ruby RuntimeError，使调用方的 rescue 能正常处理</para>
+        /// </summary>
+        internal static void InstallExceptionBridge(VALUE target, string methodName, string callbackName, bool isGlobalFunction)
+        {
+            var suffix = Guid.NewGuid().ToString("N");
+            var targetVariable = "$rubycore_callback_" + suffix + "_target";
+            var methodVariable = "$rubycore_callback_" + suffix + "_method";
+            var callbackVariable = "$rubycore_callback_" + suffix + "_callback";
+            var rubyMethod = new RbSymbol(methodName);
+            var rubyCallback = new RbSymbol(callbackName);
+
+            try
+            {
+                Runtime.rb_gv_set(targetVariable, target);
+                Runtime.rb_gv_set(methodVariable, rubyMethod.Ref);
+                Runtime.rb_gv_set(callbackVariable, rubyCallback.Ref);
+
+                var defineMethod = isGlobalFunction
+                    ? "target.send(:define_method, method_name, wrapper)\ntarget.send(:private, method_name)"
+                    : "target.send(:define_method, method_name, wrapper)\ntarget.send(:private, method_name)\ntarget.define_singleton_method(method_name, wrapper)";
+                RbEngine.Exec($@"
+                    target = {targetVariable}
+                    method_name = {methodVariable}
+                    callback_name = {callbackVariable}
+                    wrapper = proc do |*args|
+                      result = __send__(callback_name, *args)
+                      raise RuntimeError, result[1] if result[0]
+                      result[1]
+                    end
+                    {defineMethod}
+                ");
+            }
+            finally
+            {
+                Runtime.rb_gv_set(targetVariable, RbTypeMap.Qnil.Ref);
+                Runtime.rb_gv_set(methodVariable, RbTypeMap.Qnil.Ref);
+                Runtime.rb_gv_set(callbackVariable, RbTypeMap.Qnil.Ref);
+            }
+        }
+
+        /// <summary>
+        /// 将回调状态和值组合为 Ruby 数组
+        /// </summary>
+        private static RbArray CreateBridgeResult(bool hasException, RbObject value)
+        {
+            return new RbArray(new RbBool(hasException), value);
         }
 
         /// <summary>

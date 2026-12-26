@@ -31,7 +31,7 @@ namespace RubyCore
         {
             foreach (DictionaryEntry item in dictionary)
             {
-                SetItem(item.Key, item.Value);
+                SetItem(RbConverter.ToRubyValue(item.Key), RbConverter.ToRubyValue(item.Value));
             }
         }
 
@@ -44,8 +44,8 @@ namespace RubyCore
             var objType = obj.GetType();
             foreach (var prop in objType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
             {
-                var key = symbolKey ? (object)new RbSymbol(prop.Name) : prop.Name;
-                SetItem(key, prop.GetValue(obj));
+                var key = symbolKey ? (RbObject)new RbSymbol(prop.Name) : new RbString(prop.Name);
+                SetItem(key, RbConverter.ToRubyValue(prop.GetValue(obj)));
             }
         }
 

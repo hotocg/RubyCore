@@ -25,8 +25,12 @@ namespace RubyCore
             if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Ruby 模块函数名称不能为空", nameof(name));
             if (del is null) throw new ArgumentNullException(nameof(del));
 
+            var useExceptionBridge = Runtime.RequiresCallbackExceptionBridge;
+            var callbackName = useExceptionBridge ? RbCallback.CreateBridgeCallbackName() : name;
             RbCallback.KeepAlive(del);
-            Runtime.rb_define_module_function(this.Ref, name, del, arity);
+            Runtime.rb_define_module_function(this.Ref, callbackName, del, arity);
+
+            if (useExceptionBridge) RbCallback.InstallExceptionBridge(this.Ref, name, callbackName, false);
         }
 
         //public void DefineFunction(string name, Delegate func)

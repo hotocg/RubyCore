@@ -108,7 +108,7 @@ class Set
     @items.each(&block)
   end
 end
-", System.Text.Encoding.UTF8);
+            ", new System.Text.UTF8Encoding(false));
             RbEngine.AddLoadPath(setFeatureDir);
             RbEngine.Require("set");
         }
@@ -272,7 +272,7 @@ module {moduleName}
     321
   end
 end
-", System.Text.Encoding.UTF8);
+", new System.Text.UTF8Encoding(false));
 
                 // Require<T> 适合 require 后立刻拿同名或指定常量并保留静态类型
                 Assert.True(RbEngine.Require<RbObject>(rubyFeaturePath, moduleName, out var requiredModule));
@@ -306,14 +306,14 @@ module {moduleName}
     left + right
   end
 end
-", System.Text.Encoding.UTF8);
+", new System.Text.UTF8Encoding(false));
 
                 // LoadFile 执行文件后，文件中定义的模块和方法应能被后续 Ruby/C# 调用看到
                 RbEngine.Load(scriptPath);
                 Assert.Equal(7, RbEngine.Exec($"{moduleName}.add(3, 4)").As<int>());
 
                 // rb_load_protect 会捕获 Ruby raise，RbException 再把它转成 CLR Exception
-                File.WriteAllText(errorScriptPath, "raise 'load file error sample'", System.Text.Encoding.UTF8);
+                File.WriteAllText(errorScriptPath, "raise 'load file error sample'", new System.Text.UTF8Encoding(false));
                 var exception = Assert.Throws<Exception>(() => RbEngine.Load(errorScriptPath));
                 Assert.Contains("load file error sample", exception.Message);
             }
@@ -348,7 +348,7 @@ module {moduleName}
     123
   end
 end
-", System.Text.Encoding.UTF8);
+", new System.Text.UTF8Encoding(false));
 
                 Assert.True(RbEngine.Require(rubyFeaturePath, moduleName, out var module));
                 Assert.Equal(123, module.InvokeMethod("value").As<int>());
@@ -364,7 +364,7 @@ module {sameNameModuleName}
     456
   end
 end
-", System.Text.Encoding.UTF8);
+", new System.Text.UTF8Encoding(false));
 
                 // feature 名和顶层常量名完全一致时，可以使用默认 out 重载
                 RbEngine.AddLoadPath(Path.GetTempPath());
@@ -480,12 +480,17 @@ end).new
 ");
 
             Assert.True(probe.RespondTo("known_method"));
-            Assert.True(probe.RespondTo("virtual_method"));
             Assert.False(probe.RespondTo("missing_method"));
             Assert.Throws<ArgumentNullException>(() => probe.RespondTo(null!));
 
-            var exception = Assert.Throws<Exception>(() => probe.RespondTo("explosive_method"));
-            Assert.Contains("respond_to_missing failure", exception.Message);
+            var rubyVersion = new Version(RbEngine.Exec<string>("RUBY_VERSION"));
+            if (rubyVersion >= new Version(1, 9))
+            {
+                Assert.True(probe.RespondTo("virtual_method"));
+
+                var exception = Assert.Throws<Exception>(() => probe.RespondTo("explosive_method"));
+                Assert.Contains("respond_to_missing failure", exception.Message);
+            }
         }
 
         /// <summary>
@@ -517,8 +522,10 @@ end).new
             Assert.Equal(new[] { 1, 20, 3, 4 }, managedArray);
             Assert.Equal(new List<int> { 1, 20, 3, 4 }, managedList);
 
-            var eachOnlyClassName = "RubyCoreEachOnlySample" + Guid.NewGuid().ToString("N");
-            RbEngine.Exec($@"
+            if (RbEngine.Exec<bool>("Object.new.respond_to?(:enum_for)"))
+            {
+                var eachOnlyClassName = "RubyCoreEachOnlySample" + Guid.NewGuid().ToString("N");
+                RbEngine.Exec($@"
                 class {eachOnlyClassName}
                   def each
                     yield 5
@@ -528,15 +535,25 @@ end).new
                 end
             ");
 
-            // 普通 RbObject 只要响应 each，也可以直接被 C# foreach 遍历
-            var eachOnly = RbEngine.Exec($"{eachOnlyClassName}.new");
-            var eachOnlyValues = new List<int>();
-            foreach (var item in eachOnly)
-            {
-                eachOnlyValues.Add(item.As<int>());
-            }
+                // Ruby 1.8 没有 enum_for，each-only 对象的通用迭代从 Enumerator API 可用时开始验证
+                var eachOnly = RbEngine.Exec($"{eachOnlyClassName}.new");
+                var eachOnlyValues = new List<int>();
+                foreach (var item in eachOnly)
+                {
+                    eachOnlyValues.Add(item.As<int>());
+                }
 
-            Assert.Equal(new[] { 5, 6, 7 }, eachOnlyValues);
+                Assert.Equal(new[] { 5, 6, 7 }, eachOnlyValues);
+
+                dynamic dynamicEachOnly = eachOnly;
+                var dynamicEachOnlyValues = new List<int>();
+                foreach (RbObject item in dynamicEachOnly)
+                {
+                    dynamicEachOnlyValues.Add(item.As<int>());
+                }
+
+                Assert.Equal(new[] { 5, 6, 7 }, dynamicEachOnlyValues);
+            }
 
             // dynamic 索引读写会走 TryGetIndex/TrySetIndex
             dynamic dynamicArray = array;
@@ -545,15 +562,6 @@ end).new
 
             Assert.Equal(3, dynamicItem.As<int>());
             Assert.Equal(30, array[2].As<int>());
-
-            dynamic dynamicEachOnly = eachOnly;
-            var dynamicEachOnlyValues = new List<int>();
-            foreach (RbObject item in dynamicEachOnly)
-            {
-                dynamicEachOnlyValues.Add(item.As<int>());
-            }
-
-            Assert.Equal(new[] { 5, 6, 7 }, dynamicEachOnlyValues);
         }
 
         /// <summary>
@@ -826,6 +834,7 @@ end).new
 
             // Ruby 脚本侧可以直接调用 C# 注册的模块方法
             Assert.Equal("a|2|true", RbEngine.Exec($"{moduleName}.join_args('a', 2, true)").As<string>());
+            Assert.Equal("included|2", RbEngine.Exec($"Class.new {{ include {moduleName}; def call; join_args('included', 2); end }}.new.call").As<string>());
             Assert.True(RbEngine.Exec($"{moduleName}.remember('from ruby').nil?").As<bool>());
             Assert.Equal("from ruby", lastMessage);
             Assert.Equal("clr callback error sample", RbEngine.Exec($@"

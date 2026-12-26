@@ -75,10 +75,17 @@ namespace RubyCore
         /// <summary>
         /// 获取当前 Ruby 版本的特殊常量 VALUE
         /// <para>Ruby 1.8 和 1.9 的 Qtrue、Qnil、Qundef 为 0x02、0x04、0x06，Ruby 2.x 为 0x14、0x08、0x34，Ruby 3.x 为 0x14、0x04、0x24</para>
+        /// <para>SketchUp Ruby 2.0 x86 使用 Ruby 1.8 的立即值编码，因此该架构优先使用旧布局</para>
         /// <para>优先读取 DLL 导出的全局值，版本数值只用于未导出该全局值的构建</para>
         /// </summary>
         private static VALUE GetSpecialConstant(string name, int ruby18And19Value, int ruby2Value, int ruby3Value)
         {
+            var apiVersion = Runtime._ApiVersion;
+            if (IntPtr.Size == 4 && apiVersion.Major == 2 && apiVersion.Minor == 0)
+            {
+                return new VALUE(ruby18And19Value);
+            }
+
             try
             {
                 var value = WindowsLoader.GetValueByName(name, Runtime._ApiDll);
@@ -88,7 +95,6 @@ namespace RubyCore
             {
             }
 
-            var apiVersion = Runtime._ApiVersion;
             if (apiVersion.Major >= 3) return new VALUE(ruby3Value);
             if (apiVersion.Major >= 2) return new VALUE(ruby2Value);
             return new VALUE(ruby18And19Value);

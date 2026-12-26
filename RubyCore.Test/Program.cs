@@ -29,18 +29,36 @@ namespace RubyCore.Test
         {
             try
             {
+                var dlls = new string[] {
+                    @"C:\Program Files (x86)\SketchUp\SketchUp 2013\msvcrt-ruby18.dll",
+                    @"C:\Program Files (x86)\SketchUp\SketchUp 2014\msvcrt-ruby200.dll",
+                    @"C:\Program Files\SketchUp\SketchUp 2015\x64-msvcrt-ruby200.dll",
+                    @"C:\Program Files\SketchUp\SketchUp 2016\x64-msvcrt-ruby200.dll",
+                    @"C:\Program Files\SketchUp\SketchUp 2017\x64-msvcrt-ruby220.dll",
+                    @"C:\Program Files\SketchUp\SketchUp 2018\x64-msvcrt-ruby220.dll",
+                    @"C:\Program Files\SketchUp\SketchUp 2019\x64-msvcrt-ruby250.dll",
+                    @"C:\Program Files\SketchUp\SketchUp 2020\x64-msvcrt-ruby250.dll",
+                    @"C:\Program Files\SketchUp\SketchUp 2021\x64-msvcrt-ruby270.dll",
+                    @"C:\Program Files\SketchUp\SketchUp 2022\x64-msvcrt-ruby270.dll",
+                    @"C:\Program Files\SketchUp\SketchUp 2023\x64-msvcrt-ruby270.dll",
+                    @"C:\Program Files\SketchUp\SketchUp 2024\x64-ucrt-ruby320.dll",
+                    @"C:\Program Files\SketchUp\SketchUp 2025\SketchUp\x64-ucrt-ruby320.dll",
+                    @"C:\Program Files\SketchUp\SketchUp 2026\SketchUp\x64-ucrt-ruby320.dll",
+                    @"C:\Program Files\SketchUp\SketchUp 2027\SketchUp\x64-ucrt-ruby340.dll",
+                };
+
+                RbEngine.Initialize(dlls[0]);
+                Console.WriteLine(RbEngine.Exec("1+1"));
+
                 var hostDir = @"C:\Program Files\SketchUp\SketchUp 2018";
-                var dllPath = Path.Combine(hostDir, "x64-msvcrt-ruby220.dll");
+                //var dllPath = Path.Combine(hostDir, "x64-msvcrt-ruby220.dll");
 
                 //hostDir = @"C:\Program Files (x86)\SketchUp\SketchUp 2013";
                 //dllPath = Path.Combine(hostDir, "msvcrt-ruby18.dll");
-
-                //RbEngine.Initialize(dllPath);
-                RbEngine.Initialize();
+                //RbEngine.Initialize();
 
                 //Task.Run(() =>
                 //{
-                Console.WriteLine(RbEngine.Exec("1+1"));
                 //});
                 Console.ReadLine();
                 return;

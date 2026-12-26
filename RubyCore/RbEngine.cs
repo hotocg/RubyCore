@@ -100,6 +100,14 @@ namespace RubyCore
             Runtime.Initialize();
         }
 
+        ///// <summary>
+        ///// <inheritdoc cref="Runtime.Shutdown()"/>
+        ///// </summary>
+        //public static void Shutdown()
+        //{
+        //    Runtime.Shutdown();
+        //}
+
         /// <summary>
         /// 显示配置信息
         /// </summary>
@@ -210,8 +218,12 @@ namespace RubyCore
             if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Ruby 全局函数名称不能为空", nameof(name));
             if (del is null) throw new ArgumentNullException(nameof(del));
 
+            var useExceptionBridge = Runtime.RequiresCallbackExceptionBridge;
+            var callbackName = useExceptionBridge ? RbCallback.CreateBridgeCallbackName() : name;
             RbCallback.KeepAlive(del);
-            Runtime.rb_define_global_function(name, del, arity);
+            Runtime.rb_define_global_function(callbackName, del, arity);
+
+            if (useExceptionBridge) RbCallback.InstallExceptionBridge(Runtime.rb_cObject(), name, callbackName, true);
         }
 
         /// <summary>
