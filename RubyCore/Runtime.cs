@@ -13,6 +13,16 @@ namespace RubyCore
         #region 配置
 
         /// <summary>
+        /// Ruby 1.9 开始提供 ruby_sysinit，Ruby 1.8 没有该 API
+        /// </summary>
+        private static readonly Version RubySysInitVersion = new Version(1, 9);
+
+        /// <summary>
+        /// Ruby 3.4 开始需要通过 ruby_options 加载内置 Ruby 方法
+        /// </summary>
+        private static readonly Version RubyBuiltinOptionsVersion = new Version(3, 4);
+
+        /// <summary>
         /// Api DLL 路径
         /// </summary>
         internal static string _ApiDll = RbEngine.GetDefaultApiDll();
@@ -75,29 +85,38 @@ namespace RubyCore
 
         /// <summary>
         /// 初始化引擎
+        /// <para>Ruby 1.9 及以上先调用 ruby_sysinit，所有版本在导出 ruby_init_stack 时都先登记当前线程栈</para>
+        /// <para>Ruby 3.4 及以上还需用 ruby_options 完成内置方法初始化</para>
         /// </summary>
         internal static void Initialize()
         {
             if (IsInitialized) return;
 
-            if (_ApiVersion >= new Version("1.9"))
+            var apiVersion = _ApiVersion;
+
+            if (apiVersion >= RubySysInitVersion)
             {
+                if (Delegates.ruby_sysinit is null)
+                {
+                    throw new MissingMethodException($"Ruby {apiVersion} 未导出 ruby_sysinit");
+                }
+
                 var argc = 0;
                 var argvPtr = IntPtr.Zero;
                 ruby_sysinit(ref argc, ref argvPtr);
+            }
 
-                if (Delegates.ruby_init_stack is not null)
-                {
-                    // 嵌入宿主需要在创建 VM 前登记当前线程栈，供 Ruby 的执行上下文和 GC 使用
-                    var stackMarker = new VALUE(IntPtr.Zero);
-                    ruby_init_stack(ref stackMarker);
-                }
+            if (Delegates.ruby_init_stack is not null)
+            {
+                // ruby_init_stack 从 Ruby 1.8 已存在，必须在 ruby_init 前登记当前线程栈
+                var stackMarker = new VALUE(IntPtr.Zero);
+                ruby_init_stack(ref stackMarker);
             }
 
             ruby_init();
             //ruby_setup();
 
-            if (_ApiVersion >= new Version(3, 4))
+            if (apiVersion >= RubyBuiltinOptionsVersion)
             {
                 InitializeBuiltinFeatures();
             }
@@ -910,12 +929,13 @@ namespace RubyCore
                 }
 
                 #region 引擎
-                ruby_sysinit = WindowsLoader.GetFuncByName<Delegate_ruby_sysinit>(nameof(ruby_sysinit), _ApiDll);
-                ruby_setup = WindowsLoader.GetFuncByName<Delegate_ruby_setup>(nameof(ruby_setup), _ApiDll);
+                ruby_sysinit = WindowsLoader.TryGetFuncByName<Delegate_ruby_sysinit>(nameof(ruby_sysinit), _ApiDll);
+                ruby_setup = WindowsLoader.TryGetFuncByName<Delegate_ruby_setup>(nameof(ruby_setup), _ApiDll);
                 ruby_init_stack = WindowsLoader.TryGetFuncByName<Delegate_ruby_init_stack>(nameof(ruby_init_stack), _ApiDll);
                 ruby_init = WindowsLoader.GetFuncByName<Delegate_ruby_init>(nameof(ruby_init), _ApiDll);
 
-                if (_ApiVersion >= new Version(3, 4))
+                // Ruby 3.4 的内置 String 和数值方法需要 ruby_options 完成启动初始化
+                if (_ApiVersion >= RubyBuiltinOptionsVersion)
                 {
                     ruby_options = WindowsLoader.GetFuncByName<Delegate_ruby_options>(nameof(ruby_options), _ApiDll);
                     ruby_executable_node = WindowsLoader.GetFuncByName<Delegate_ruby_executable_node>(nameof(ruby_executable_node), _ApiDll);
@@ -982,6 +1002,7 @@ namespace RubyCore
                 rb_sym2id = WindowsLoader.GetFuncByName<Delegate_rb_sym2id>(nameof(rb_sym2id), _ApiDll);
                 rb_funcall = WindowsLoader.GetFuncByName<Delegate_rb_funcall>(nameof(rb_funcall), _ApiDll);
                 rb_funcallv = WindowsLoader.GetFuncByName<Delegate_rb_funcallv>(nameof(rb_funcallv), _ApiDll);
+                // Ruby 1.8 不导出 rb_block_call，迭代器会回退到 Ruby 的 Enumerator
                 rb_block_call = WindowsLoader.TryGetFuncByName<Delegate_rb_block_call>(nameof(rb_block_call), _ApiDll);
                 #endregion
 

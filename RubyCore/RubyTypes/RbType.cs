@@ -66,26 +66,32 @@ namespace RubyCore
         static RbTypeMap()
         {
             Qfalse = new RbObject(0x00);
-            
-            Qnil = new RbObject(GetQnil());
 
-            Qtrue = new RbObject(0x14);
-            Qundef = new RbObject(0x34);
+            Qnil = new RbObject(GetSpecialConstant("Qnil", 0x04, 0x08, 0x04));
+            Qtrue = new RbObject(GetSpecialConstant("Qtrue", 0x02, 0x14, 0x14));
+            Qundef = new RbObject(GetSpecialConstant("Qundef", 0x06, 0x34, 0x24));
         }
 
-        private static VALUE GetQnil()
+        /// <summary>
+        /// 获取当前 Ruby 版本的特殊常量 VALUE
+        /// <para>Ruby 1.8 和 1.9 的 Qtrue、Qnil、Qundef 为 0x02、0x04、0x06，Ruby 2.x 为 0x14、0x08、0x34，Ruby 3.x 为 0x14、0x04、0x24</para>
+        /// <para>优先读取 DLL 导出的全局值，版本数值只用于未导出该全局值的构建</para>
+        /// </summary>
+        private static VALUE GetSpecialConstant(string name, int ruby18And19Value, int ruby2Value, int ruby3Value)
         {
             try
             {
-                var value = WindowsLoader.GetValueByName("Qnil", Runtime._ApiDll);
+                var value = WindowsLoader.GetValueByName(name, Runtime._ApiDll);
                 if (!value.IsNull) return value;
             }
             catch
             {
             }
 
-            // Ruby 2.x 使用 0x08，Ruby 3.x 使用 0x04，或者用 RbEngine.Exec("nil")
-            return new VALUE(Runtime._ApiVersion.Major >= 3 ? 0x04 : 0x08);
+            var apiVersion = Runtime._ApiVersion;
+            if (apiVersion.Major >= 3) return new VALUE(ruby3Value);
+            if (apiVersion.Major >= 2) return new VALUE(ruby2Value);
+            return new VALUE(ruby18And19Value);
         }
 
     }
